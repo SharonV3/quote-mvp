@@ -124,8 +124,12 @@ def create_sample(s=Depends(db)):
 def upload(cid: int, files: list[UploadFile], reprocess: bool = False, s=Depends(db)):
     c = get(s, Comparison, cid)
     errors = []
+    added_labels = []
     for file in files:
         content = file.file.read(MAX_BYTES + 1)
+        if len(content) > MAX_BYTES:
+            errors.append(f"{file.filename}: file exceeds maximum size of {MAX_BYTES} bytes.")
+            continue
         digest = hashlib.sha256(content).hexdigest()
         old = [q for q in c.quotations if q.data.get("sha256") == digest]
         if old and not reprocess:
@@ -152,7 +156,9 @@ def upload(cid: int, files: list[UploadFile], reprocess: bool = False, s=Depends
         for label, result in zip(free, found_quotes):
             c.quotations.append(Quotation(data=record(label, file.filename, digest, blocks, warnings, result,
                                                       len(found_quotes))))
-            changed(s, c, f"uploaded {label}")
+            added_labels.append(label)
+    if added_labels:
+        changed(s, c, f"uploaded {', '.join(added_labels)}")
     return {"errors": errors}
 
 
@@ -219,6 +225,7 @@ def edit(s, qid, action, apply):
     apply(data)
     q.data = data
     changed(s, get(s, Comparison, q.comparison_id), f"{action} {data['label']}")
+    return {"ok": True, "id": q.id, "label": data["label"]}
 
 
 @app.patch("/quotations/{qid}/fields/{name}")
@@ -232,7 +239,7 @@ def correct(qid: int, name: str, body: Change, s=Depends(db)):
         data["facts"][name] = body.value
         data.setdefault("statuses", {})[name] = "found" if body.value else "not_stated"
         data["verified"] = False
-    edit(s, qid, f"{body.user} corrected {name} on", apply)
+    return edit(s, qid, f"{body.user} corrected {name} on", apply)
 
 
 @app.put("/comparisons/{cid}/line-matches")
@@ -240,23 +247,35 @@ def line_matches(cid: int, body: dict[int, list[llm.Line]], s=Depends(db)):
     ids = {q.id for q in get(s, Comparison, cid).quotations}
     if not body.keys() <= ids:
         raise HTTPException(404, "Quotation is not part of this comparison.")
+    results = []
     for qid, lines in body.items():
-        edit(s, qid, "lines changed on",
-             lambda d: d.update(lines=[x.model_dump() for x in lines], verified=False))
+        results.append(edit(s, qid, "lines changed on",
+                            lambda d: d.update(lines=[x.model_dump() for x in lines], verified=False)))
+    return {"updated": results}
 
 
 @app.post("/quotations/{qid}/verify")
 def verify(qid: int, body: Verify, s=Depends(db)):
-    edit(s, qid, f"{body.user} verified",
-         lambda d: d.update(verified=True, imported=body.imported, spec_ok=body.spec_ok))
+    return edit(s, qid, f"{body.user} verified",
+                lambda d: d.update(verified=True, imported=body.imported, spec_ok=body.spec_ok))
+
+
+@app.delete("/quotations/{qid}", status_code=204)
+def delete_quotation(qid: int, s=Depends(db)):
+    q = get(s, Quotation, qid)
+    c = get(s, Comparison, q.comparison_id)
+    label = q.data.get("label", str(qid))
+    s.delete(q)
+    changed(s, c, f"deleted {label}")
+    return Response(status_code=204)
 
 
 @app.post("/comparisons/{cid}/evaluate")
 def run_evaluation(cid: int, body: Rates, s=Depends(db)):
     c = get(s, Comparison, cid)
     new = body.model_dump()
-    if any(new[k] and new[k] != c.config[k] for k in new):
-        c.config = {**c.config, **{k: v for k, v in new.items() if v}}
+    if any(new[k] != c.config[k] for k in new):
+        c.config = {**c.config, **new}
         changed(s, c, "rates changed")
     return report.assess(c.config, verified_quotes(c))
 
@@ -283,6 +302,7 @@ def approve(rid: int, body: Approval, s=Depends(db)):
     r.approval = f"{body.user} at {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC: {body.decision}"
     s.add(AuditEvent(comparison_id=r.comparison_id, action=f"report {rid} approved by {body.user}"))
     s.commit()
+    return {"id": r.id, "approval": r.approval}
 
 
 @app.get("/reports/{rid}/export")
@@ -294,9 +314,13 @@ def export(rid: int, format: str = "md", s=Depends(db)):
     if format != "xlsx":
         raise HTTPException(422, "Format must be md or xlsx.")
     book = Workbook()
-    ids = list(r.table)
-    rows = [["Approval", note], ["Measure", *ids],
-            *[[m, *(r.table[i][m] for i in ids)] for m in r.table[ids[0]]]]
+    ids = list(r.table or {})
+    measures = list(r.table[ids[0]]) if ids else []
+    rows = [
+        ["Approval", note],
+        ["Measure", *ids],
+        *[[m, *(r.table.get(i, {}).get(m, "") for i in ids)] for m in measures],
+    ]
     for row in rows:  # block spreadsheet formula injection
         book.active.append(["'" + str(x) if str(x).startswith(("=", "+", "-", "@")) else str(x) for x in row])
     buffer = io.BytesIO()
@@ -307,7 +331,10 @@ def export(rid: int, format: str = "md", s=Depends(db)):
 
 @app.delete("/comparisons/{cid}", status_code=204)
 def delete(cid: int, s=Depends(db)):
-    s.delete(get(s, Comparison, cid))
+    c = get(s, Comparison, cid)
     s.add(AuditEvent(comparison_id=cid, action="deleted"))
+    s.flush()
+    s.delete(c)
     s.commit()
     shutil.rmtree(FILES / str(cid), ignore_errors=True)
+    return Response(status_code=204)

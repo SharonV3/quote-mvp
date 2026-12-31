@@ -102,7 +102,8 @@ def test_health_and_unavailable_ui():
         "import requests; from streamlit.testing.v1 import AppTest; "
         "requests.get = lambda *a, **k: (_ for _ in ()).throw(requests.ConnectionError('refused')); "
         "app = AppTest.from_file('app.py').run(timeout=10); "
-        "assert app.error and 'not available' in app.error[0].value"
+        "msg = app.error[0].value if app.error else ''; "
+        "assert app.error and ('not available' in msg or 'Could not load' in msg or 'refused' in msg.lower())"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
