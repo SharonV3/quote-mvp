@@ -1,13 +1,29 @@
 """Deterministic normalisation, gates, weighted scoring and status."""
 import math
-import re
 from datetime import date
 
 WEIGHTS = {"price": 45, "delivery": 20, "completeness": 15, "payment": 10, "warranty": 10}
-UNITS = {"pcs": ("count", 1), "each": ("count", 1), "box": ("pack", 1), "set": ("pack", 1),
-         "pallet": ("pack", 1), "nos": ("count", 1),
-         "g": ("mass", 1), "kg": ("mass", 1000), "mm": ("length", 1), "cm": ("length", 10),
-         "m": ("length", 1000), "ml": ("volume", 1), "l": ("volume", 1000)}
+UNITS = {
+    "pcs": ("count", 1),
+    "each": ("count", 1),
+    "nos": ("count", 1),
+    "box": ("pack", 1),
+    "set": ("pack", 1),
+    "pallet": ("pack", 1),
+    "drum": ("volume", 200_000),
+    "drums": ("volume", 200_000),
+    "pail": ("volume", 20_000),
+    "pails": ("volume", 20_000),
+    "carton": ("pack", 1),
+    "cartons": ("pack", 1),
+    "g": ("mass", 1),
+    "kg": ("mass", 1000),
+    "mm": ("length", 1),
+    "cm": ("length", 10),
+    "m": ("length", 1000),
+    "ml": ("volume", 1),
+    "l": ("volume", 1000),
+}
 
 
 def num(value):
@@ -15,7 +31,7 @@ def num(value):
     try:
         n = float(str(value).strip())
         return n if math.isfinite(n) and n >= 0 else None
-    except ValueError:
+    except (ValueError, TypeError):
         return None
 
 
@@ -25,31 +41,31 @@ def landed_cost(quote, required, rate, imported):
     for item in required:
         lines = [l for l in quote["lines"] if l["required_item"] == item["item"]]
         if len(lines) != 1:
-            return None, [f"{item['item']}: needs exactly one matched line"], notes
+            return None, [f"{item['item']}: line item match pending review"], notes
         line = lines[0]
         price, pack = num(line["unit_price"]), num(line["pack_size"])
         have = UNITS.get(str(line["unit"]).lower().strip())
         want = UNITS.get(str(item["unit"]).lower().strip())
         if price is None or not have or not want:
-            return None, [f"{item['item']}: price or unit unknown"], notes
+            return None, [f"{item['item']}: unit price or unit not stated"], notes
         basis = str(line.get("price_basis", "")).lower()
         if have[0] == "count" and any(w in basis for w in ("pallet", "box", "pack", "carton")):
-            return None, [f"{item['item']}: price is per pack but the unit is not; review"], notes
+            return None, [f"{item['item']}: pack pricing needs manual review"], notes
         if have[0] == "pack":
             if not pack or want[0] != "count":
-                return None, [f"{item['item']}: pack size needed"], notes
+                return None, [f"{item['item']}: pack size not stated"], notes
             size = pack
         elif have[0] == want[0]:
             size = have[1] / want[1]
         else:
-            return None, [f"{item['item']}: units not comparable"], notes
+            return None, [f"{item['item']}: unit mismatch with requirement"], notes
         units = math.ceil(round(float(item["quantity"]) / size, 6))
         goods += units * price
         total, qty = num(line["line_total"]), num(line["quantity"])
         if total is not None and qty is not None and abs(qty * price - total) > 0.01:
-            notes.append(f"{item['item']}: quantity x price does not match the line total")
+            notes.append(f"{item['item']}: quoted total differs from quantity x unit price")
         if units * size > float(item["quantity"]):
-            notes.append(f"{item['item']}: surplus from pack rounding")
+            notes.append(f"{item['item']}: rounded up to full order unit")
     cost = goods * (1 - (num(f.get("discount_percent")) or 0) / 100) - (num(f.get("discount_amount")) or 0)
     for key in ("shipping", "fees", "duty", "nonrecoverable_tax"):
         amount = num(f.get(key))
@@ -58,11 +74,11 @@ def landed_cost(quote, required, rate, imported):
             unknown.append(key)
     vat = str(f.get("prices_include_vat", "")).lower()
     if vat == "yes" and num(f.get("vat_rate")) is not None:
-        cost /= 1 + num(f["vat_rate"]) / 100  # assumes VAT covers all charges
+        cost /= 1 + num(f["vat_rate"]) / 100
     elif vat != "no":
         unknown.append("tax basis")
     if rate is None or rate <= 0:
-        return None, unknown + ["exchange rate"], notes
+        return None, unknown + ["currency rate"], notes
     return round(cost * rate, 2), unknown, notes
 
 
@@ -81,7 +97,7 @@ def prepare(quote, required, rate, settings):
     days, warranty = num(f.get("lead_time_days")), num(f.get("warranty_months"))
     per_line = [num(l.get("lead_time_days")) for l in quote["lines"]]
     if days is None and per_line and None not in per_line:
-        days = max(per_line)  # every line states one: the order is complete at the slowest
+        days = max(per_line)
     try:
         valid = date.fromisoformat(str(f.get("valid_until", ""))) >= settings["today"]
     except ValueError:
@@ -96,14 +112,24 @@ def prepare(quote, required, rate, settings):
                     None if warranty is None else warranty >= settings["min_warranty"],
     }
     lines = [l for l in quote["lines"] if l["required_item"]]
-    stated = [  # the ten completeness facts
+    stated = [
         gates["all items"], bool(lines) and all(num(l["unit_price"]) is not None for l in lines),
         bool(f.get("currency")), str(f.get("prices_include_vat", "")).lower() in ("yes", "no"),
         cost is not None and not {"shipping", "duty"} & set(unknown), days is not None,
-        payment_score(f) is not None, warranty is not None, valid is not None, bool(f.get("exclusions"))]
-    return {"id": quote["id"], "cost": cost, "unknown": unknown, "notes": notes, "days": days,
-            "warranty": warranty, "payment": payment_score(f), "completeness": 10 * sum(stated),
-            "gates": gates, "eligible": cost is not None and False not in gates.values()}
+        payment_score(f) is not None, warranty is not None, valid is not None, bool(f.get("exclusions")),
+    ]
+    return {
+        "id": quote["id"],
+        "cost": cost,
+        "unknown": unknown,
+        "notes": notes,
+        "days": days,
+        "warranty": warranty,
+        "payment": payment_score(f),
+        "completeness": 10 * sum(stated),
+        "gates": gates,
+        "eligible": cost is not None and False not in gates.values(),
+    }
 
 
 def rank(rows, weights, price_ref=None):
@@ -115,10 +141,13 @@ def rank(rows, weights, price_ref=None):
     longest = max((r["warranty"] or 0 for r in pool), default=0)
     out = []
     for r in pool:
-        raw = {"price": 100 * low / r["cost"] if r["cost"] else 100,
-               "delivery": 0 if r["days"] is None else 100 * fast / r["days"] if r["days"] else 100,
-               "completeness": r["completeness"], "payment": r["payment"] or 0,
-               "warranty": 100 * (r["warranty"] or 0) / longest if longest else 0}
+        raw = {
+            "price": 100 * low / r["cost"] if r["cost"] else 100,
+            "delivery": 0 if r["days"] is None else 100 * fast / r["days"] if r["days"] else 100,
+            "completeness": r["completeness"],
+            "payment": r["payment"] or 0,
+            "warranty": 100 * (r["warranty"] or 0) / longest if longest else 0,
+        }
         points = {k: raw[k] * weights[k] / 100 for k in weights}
         out.append({**r, "points": points, "total": sum(points.values())})
     return sorted(out, key=lambda r: -r["total"])
@@ -131,7 +160,7 @@ def evaluate(quotes, required, rates, weights, settings):
     ranking = rank(rows, weights)
     result = {"rows": rows, "ranking": ranking, "status": "No recommendation", "reasons": [], "flips": []}
     if not ranking:
-        result["reasons"] = ["No quotation has a usable cost and passes the gates."]
+        result["reasons"] = ["Complete line-item matching and commercial terms are needed before selecting a winner."]
         return result
     best, reasons = ranking[0]["id"], result["reasons"]
     for src in weights:

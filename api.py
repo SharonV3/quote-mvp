@@ -2,6 +2,7 @@ import copy
 import hashlib
 import io
 import os
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,8 @@ load_dotenv()  # before quotecompare imports; real environment variables win
 
 from fastapi import Depends, FastAPI, HTTPException, Response, UploadFile
 from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 from pydantic import BaseModel, Field
 
 from quotecompare import llm, report, review
@@ -88,10 +91,13 @@ def changed(s, comparison, action):
     s.commit()
 
 
-def verified_quotes(comparison):
+def verified_quotes(comparison, material=None):
     quotes = [{**q.data, "id": q.data["label"]} for q in comparison.quotations]
+    if material:
+        base_req = (comparison.config or {}).get("required") or []
+        quotes = [q for q in quotes if report.infer_material_group(q, base_req) == material]
     if len(quotes) < 2 or not all(q.get("verified") for q in quotes):
-        raise HTTPException(409, "At least two quotations are needed, all verified.")
+        raise HTTPException(409, f"At least two verified quotations are needed for {material or 'comparison'}.")
     return quotes
 
 
@@ -101,6 +107,17 @@ def aed_config(config):
     cfg["rates"] = {CURRENCY: 1.0}
     cfg["rate_note"] = "AED only (FX disabled)"
     return cfg
+
+
+def _parse_aed_number(val):
+    if isinstance(val, (int, float)):
+        return float(val)
+    if not isinstance(val, str):
+        return None
+    cleaned = val.replace("AED", "").replace(",", "").strip()
+    if re.fullmatch(r"-?\d+(\.\d+)?", cleaned):
+        return float(cleaned)
+    return None
 
 
 @app.post("/comparisons", status_code=201)
@@ -216,10 +233,23 @@ def status(cid: int, s=Depends(db)):
         "title": c.title,
         "config": cfg,
         "quotations": [
-            {"id": q.id, "label": q.data["label"], "verified": q.data.get("verified", False)}
+            {
+                "id": q.id,
+                "label": q.data["label"],
+                "verified": q.data.get("verified", False),
+                "material": report.infer_material_group(q.data, cfg.get("required") or []),
+            }
             for q in c.quotations
         ],
-        "reports": [{"id": r.id, "stale": r.stale, "approval": r.approval} for r in c.reports],
+        "reports": [
+            {
+                "id": r.id,
+                "stale": r.stale,
+                "approval": r.approval,
+                "material": (r.table or {}).get("_material", "Comparison"),
+            }
+            for r in c.reports
+        ],
     }
 
 
@@ -287,22 +317,50 @@ def run_evaluation(cid: int, body: EvaluateRequest | None = None, s=Depends(db))
     if cfg != c.config:
         c.config = cfg
         changed(s, c, "normalized currency to AED")
-    return report.assess(cfg, verified_quotes(c))
+    all_quotes = [{**q.data, "id": q.data["label"]} for q in c.quotations]
+    grouped = report.group_quotes_by_material(cfg, all_quotes)
+
+    evaluations = {}
+    for mat, (grp_cfg, grp_quotes) in grouped.items():
+        if len(grp_quotes) >= 2 and all(q.get("verified") for q in grp_quotes):
+            evaluations[mat] = report.assess(grp_cfg, grp_quotes)
+
+    if not evaluations:
+        raise HTTPException(409, "No material group has at least two verified quotations.")
+
+    if len(evaluations) == 1:
+        only_mat, only_eval = next(iter(evaluations.items()))
+        return {**only_eval, "material": only_mat, "groups": evaluations}
+    return {"groups": evaluations}
 
 
 @app.post("/comparisons/{cid}/reports", status_code=201)
 def make_report(cid: int, s=Depends(db)):
     c = get(s, Comparison, cid)
     cfg = aed_config(c.config)
-    try:
-        body, table = report.write(cfg, verified_quotes(c))
-    except RuntimeError as exc:
-        raise HTTPException(502, str(exc))
-    r = Report(body=body, table=table)
-    c.reports.append(r)
-    s.add(AuditEvent(comparison_id=cid, action="report generated"))
+    all_quotes = [{**q.data, "id": q.data["label"]} for q in c.quotations]
+    grouped = report.group_quotes_by_material(cfg, all_quotes)
+
+    created = []
+    for mat, (grp_cfg, grp_quotes) in grouped.items():
+        if len(grp_quotes) < 2 or not all(q.get("verified") for q in grp_quotes):
+            continue
+        try:
+            body, table = report.write(grp_cfg, grp_quotes)
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc))
+        tagged_body = f"<!-- material: {mat} -->\n\n{body}"
+        r = Report(body=tagged_body, table={"_material": mat, **table})
+        c.reports.append(r)
+        s.flush()
+        created.append({"id": r.id, "material": mat, "body": body})
+
+    if not created:
+        raise HTTPException(409, "No material group has at least two verified quotations.")
+
+    s.add(AuditEvent(comparison_id=cid, action=f"reports generated ({', '.join(x['material'] for x in created)})"))
     s.commit()
-    return {"id": r.id, "body": body}
+    return {"id": created[0]["id"], "body": created[0]["body"], "reports": created}
 
 
 @app.post("/reports/{rid}/approve")
@@ -324,20 +382,87 @@ def export(rid: int, format: str = "md", s=Depends(db)):
         return Response(f"{note}\n\n{r.body}", media_type="text/markdown")
     if format != "xlsx":
         raise HTTPException(422, "Format must be md or xlsx.")
+
+    table = dict(r.table or {})
+    material = str(table.pop("_material", "Comparison"))
+    safe_material = re.sub(r"[\\/*?:\[\]]", "_", material).strip() or "Comparison"
+    sheet_title = f"{safe_material}_Comparison"[:31]
+
     book = Workbook()
-    ids = list(r.table or {})
-    measures = list(r.table[ids[0]]) if ids else []
-    rows = [
-        ["Approval", note],
-        ["Measure", *ids],
-        *[[m, *(r.table.get(i, {}).get(m, "") for i in ids)] for m in measures],
-    ]
-    for row in rows:  # block spreadsheet formula injection
-        book.active.append(["'" + str(x) if str(x).startswith(("=", "+", "-", "@")) else str(x) for x in row])
+    ws = book.active
+    ws.title = sheet_title
+
+    ids = list(table.keys())
+    measures = list(table[ids[0]].keys()) if ids else []
+    total_cols = max(2, 1 + len(ids))
+
+    navy = PatternFill("solid", fgColor="1F4E78")
+    sub_fill = PatternFill("solid", fgColor="D9E1F2")
+    thin = Side(border_style="thin", color="BFBFBF")
+    grid = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=total_cols)
+    ws["A1"] = f"{material} Comparison — Report #{rid}"
+    ws["A1"].font = Font(bold=True, size=14, color="1F4E78")
+
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=total_cols)
+    ws["A2"] = f"Currency: {CURRENCY} | Status: {note}"
+    ws["A2"].font = Font(italic=True, size=10)
+
+    headers = ["Criteria / Measure", *ids]
+    for col_idx, h in enumerate(headers, start=1):
+        cell = ws.cell(row=4, column=col_idx, value=h)
+        cell.fill = navy
+        cell.font = Font(bold=True, color="FFFFFF", size=11)
+        cell.border = grid
+        cell.alignment = Alignment(horizontal="center" if col_idx > 1 else "left", vertical="center", wrap_text=True)
+
+    for row_idx, m in enumerate(measures, start=5):
+        m_cell = ws.cell(row=row_idx, column=1, value=m)
+        m_cell.font = Font(bold=True, size=10)
+        m_cell.fill = sub_fill
+        m_cell.border = grid
+        m_cell.alignment = Alignment(vertical="center", wrap_text=True)
+
+        for col_idx, qid in enumerate(ids, start=2):
+            raw = table.get(qid, {}).get(m, "")
+            text = str(raw)
+            num = _parse_aed_number(raw) if any(k in m.lower() for k in ("cost", "price", "total", "shipping")) else None
+            if num is not None:
+                cell = ws.cell(row=row_idx, column=col_idx, value=num)
+                cell.number_format = '"AED "#,##0.00'
+            else:
+                safe = "'" + text if text.startswith(("=", "+", "-", "@")) else text
+                cell = ws.cell(row=row_idx, column=col_idx, value=safe)
+            cell.border = grid
+            cell.alignment = Alignment(horizontal="right" if num is not None else "left", vertical="center", wrap_text=True)
+
+    for col_idx in range(1, total_cols + 1):
+        letter = get_column_letter(col_idx)
+        widest = max(
+            (len(str(ws.cell(row=row, column=col_idx).value or "")) for row in range(4, ws.max_row + 1)),
+            default=14,
+        )
+        ws.column_dimensions[letter].width = min(max(widest + 5, 18), 42)
+
+    ws.freeze_panes = "B5"
     buffer = io.BytesIO()
     book.save(buffer)
-    return Response(buffer.getvalue(),
-                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    return Response(
+        buffer.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{safe_material}_Comparison_report_{rid}.xlsx"'},
+    )
+
+
+@app.delete("/reports/{rid}", status_code=204)
+def delete_report(rid: int, s=Depends(db)):
+    r = get(s, Report, rid)
+    cid = r.comparison_id
+    s.delete(r)
+    s.add(AuditEvent(comparison_id=cid, action=f"deleted report {rid}"))
+    s.commit()
+    return Response(status_code=204)
 
 
 @app.delete("/comparisons/{cid}", status_code=204)
