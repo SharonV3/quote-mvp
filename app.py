@@ -3,6 +3,7 @@ import requests
 import streamlit as st
 
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000").rstrip("/")
+CURRENCY = "AED"
 
 st.set_page_config(page_title="Quotation Comparison", layout="wide")
 
@@ -33,18 +34,9 @@ with st.sidebar:
 
     st.divider()
     st.subheader("Create Comparison")
-    if st.button("Load Sample Comparison", use_container_width=True):
-        try:
-            created = api("POST", "/comparisons/sample")
-            st.success(f"Created comparison #{created['id']}")
-            cid = created["id"]
-            st.rerun()
-        except Exception as exc:
-            st.error(str(exc))
-
     with st.expander("New empty comparison"):
         title = st.text_input("Title", value="Quotation Comparison #2")
-        base = st.text_input("Base currency", value="EUR")
+        st.caption(f"Currency: `{CURRENCY}` (AED only)")
         item_name = st.text_input("Required item", value="Server Node")
         item_qty = st.number_input("Quantity", min_value=0.1, value=1.0)
         item_unit = st.text_input("Unit", value="unit")
@@ -55,7 +47,7 @@ with st.sidebar:
                     "/comparisons",
                     json={
                         "title": title,
-                        "base": base,
+                        "base": CURRENCY,
                         "required": [{"item": item_name, "quantity": item_qty, "unit": item_unit}],
                     },
                 )
@@ -67,14 +59,14 @@ try:
     status = api("GET", f"/comparisons/{cid}/status")
 except Exception as exc:
     st.error(f"Could not load comparison #{cid} from {API_URL}: {exc}")
-    st.info("Make sure FastAPI is running on 127.0.0.1:8000, or click 'Load Sample Comparison' in the sidebar.")
+    st.info("Make sure FastAPI is running on 127.0.0.1:8000, or create a new comparison in the sidebar.")
     st.stop()
 
 config = status["config"]
 quotations_meta = status["quotations"]
 reports_meta = status["reports"]
 
-st.caption(f"#{cid} — **{status['title']}** | Base currency: `{config.get('base', 'EUR')}`")
+st.caption(f"#{cid} — **{status['title']}** | Currency: `{CURRENCY}`")
 
 # --- Top summary metrics ---
 verified_count = sum(1 for q in quotations_meta if q["verified"])
@@ -85,13 +77,13 @@ c3.metric("Reports", len(reports_meta))
 c4.metric("Max Days / Min Warranty", f"{config.get('max_days', 42)}d / {config.get('min_warranty', 12)}m")
 
 tab_review, tab_upload, tab_eval, tab_reports = st.tabs(
-    ["Quotations (A–J)", "Upload Files", "Evaluate & FX", "Reports & Export"]
+    ["Quotations (A–J)", "Upload Files", "Evaluate (AED)", "Reports & Export"]
 )
 
 # --- Tab 1: Review & Verify Quotations ---
 with tab_review:
     if not quotations_meta:
-        st.info("No quotations attached yet. Upload files or create a sample comparison.")
+        st.info("No quotations attached yet. Upload files in the Upload Files tab.")
     else:
         labels = [f"{q['label']} (id={q['id']}, {'verified' if q['verified'] else 'unverified'})" for q in quotations_meta]
         selected_idx = st.selectbox("Select quotation", range(len(quotations_meta)), format_func=lambda i: labels[i])
@@ -191,21 +183,14 @@ with tab_upload:
         except Exception as exc:
             st.error(str(exc))
 
-# --- Tab 3: Evaluate & FX ---
+# --- Tab 3: Evaluate (AED only) ---
 with tab_eval:
-    st.subheader("Exchange Rates")
-    current_rates = config.get("rates", {})
-    rate_note = st.text_input("Rate source & date note", value=config.get("rate_note", ""))
-    rates_text = st.text_area(
-        "Rates JSON (relative to base currency)",
-        value=json_str if (json_str := __import__("json").dumps(current_rates, indent=2)) else "{}",
-        height=120,
-    )
+    st.subheader("Evaluation (AED only)")
+    st.caption("FX and exchange rates are disabled; all comparisons are evaluated in AED.")
 
     if st.button("Evaluate", type="primary"):
         try:
-            parsed_rates = __import__("json").loads(rates_text or "{}")
-            assessment = api("POST", f"/comparisons/{cid}/evaluate", json={"rates": parsed_rates, "rate_note": rate_note})
+            assessment = api("POST", f"/comparisons/{cid}/evaluate", json={})
             st.success("Evaluation complete.")
             st.json(assessment)
         except Exception as exc:

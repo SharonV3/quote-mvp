@@ -14,7 +14,7 @@ from fastapi import Depends, FastAPI, HTTPException, Response, UploadFile
 from openpyxl import Workbook
 from pydantic import BaseModel, Field
 
-from quotecompare import llm, report, review, sample
+from quotecompare import llm, report, review
 from quotecompare.db import AuditEvent, Base, Comparison, Quotation, Report, Session, engine
 from quotecompare.extract import MAX_BYTES, ExtractionError, extract
 from quotecompare.score import WEIGHTS
@@ -113,27 +113,6 @@ def create(body: NewComparison, s=Depends(db)):
     s.add(c)
     s.flush()
     changed(s, c, "created")
-    return {"id": c.id}
-
-
-@app.post("/comparisons/sample", status_code=201)
-def create_sample(s=Depends(db)):
-    c = Comparison(
-        title="Invented sample",
-        config={
-            "base": CURRENCY,
-            "required": sample.REQUIRED,
-            "weights": WEIGHTS,
-            "max_days": 42,
-            "min_warranty": 12,
-            "rates": {CURRENCY: 1.0},
-            "rate_note": "AED only (FX disabled)",
-        },
-    )
-    c.quotations = [Quotation(data={**q, "label": q["id"], "overrides": []}) for q in sample.QUOTES]
-    s.add(c)
-    s.flush()
-    changed(s, c, "sample created")
     return {"id": c.id}
 
 
