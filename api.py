@@ -1,7 +1,6 @@
 import copy
 import hashlib
 import io
-import json
 import os
 import shutil
 from datetime import datetime, timezone
@@ -24,6 +23,8 @@ Base.metadata.create_all(engine)
 FILES = Path(os.getenv("FILE_DIR", "data/files"))
 app = FastAPI(title="Quotation comparison")
 
+CURRENCY = "AED"
+
 
 @app.get("/health")
 def health():
@@ -38,7 +39,7 @@ class Item(BaseModel):
 
 class NewComparison(BaseModel):
     title: str
-    base: str = "EUR"
+    base: str = CURRENCY
     required: list[Item] = Field(min_length=1)
     weights: dict[str, int] = WEIGHTS
     max_days: int = 42
@@ -57,8 +58,8 @@ class Verify(BaseModel):
     spec_ok: bool = False
 
 
-class Rates(BaseModel):
-    rates: dict[str, float] = {}
+class EvaluateRequest(BaseModel):
+    rates: dict[str, float] = Field(default_factory=dict)
     rate_note: str = ""
 
 
@@ -91,17 +92,24 @@ def verified_quotes(comparison):
     quotes = [{**q.data, "id": q.data["label"]} for q in comparison.quotations]
     if len(quotes) < 2 or not all(q.get("verified") for q in quotes):
         raise HTTPException(409, "At least two quotations are needed, all verified.")
-    currencies = {q["facts"].get("currency") for q in quotes} - {"", None, comparison.config["base"]}
-    if currencies & comparison.config["rates"].keys() and not comparison.config["rate_note"]:
-        raise HTTPException(409, "Enter the exchange rate source and date.")
     return quotes
+
+
+def aed_config(config):
+    cfg = dict(config or {})
+    cfg["base"] = CURRENCY
+    cfg["rates"] = {CURRENCY: 1.0}
+    cfg["rate_note"] = "AED only (FX disabled)"
+    return cfg
 
 
 @app.post("/comparisons", status_code=201)
 def create(body: NewComparison, s=Depends(db)):
     if set(body.weights) != set(WEIGHTS) or sum(body.weights.values()) != 100 or min(body.weights.values()) < 0:
         raise HTTPException(422, "Weights must cover all criteria, be non-negative and total 100.")
-    c = Comparison(title=body.title, config={**body.model_dump(exclude={"title"}), "rates": {}, "rate_note": ""})
+    payload = body.model_dump(exclude={"title"})
+    payload["base"] = CURRENCY
+    c = Comparison(title=body.title, config={**payload, "rates": {CURRENCY: 1.0}, "rate_note": "AED only (FX disabled)"})
     s.add(c)
     s.flush()
     changed(s, c, "created")
@@ -110,9 +118,18 @@ def create(body: NewComparison, s=Depends(db)):
 
 @app.post("/comparisons/sample", status_code=201)
 def create_sample(s=Depends(db)):
-    c = Comparison(title="Invented sample", config={
-        "base": "EUR", "required": sample.REQUIRED, "weights": WEIGHTS, "max_days": 42,
-        "min_warranty": 12, "rates": {"USD": 0.9}, "rate_note": "invented sample rate"})
+    c = Comparison(
+        title="Invented sample",
+        config={
+            "base": CURRENCY,
+            "required": sample.REQUIRED,
+            "weights": WEIGHTS,
+            "max_days": 42,
+            "min_warranty": 12,
+            "rates": {CURRENCY: 1.0},
+            "rate_note": "AED only (FX disabled)",
+        },
+    )
     c.quotations = [Quotation(data={**q, "label": q["id"], "overrides": []}) for q in sample.QUOTES]
     s.add(c)
     s.flush()
@@ -170,16 +187,20 @@ def record(label, filename, digest, blocks, file_warnings, result, count):
         warnings.append("The split between quotations is uncertain. Review against the source.")
     cited = set()
     for f in result.facts:
-        cited.update(f.evidence)
+        ev = list(f.evidence or [])
+        val = f.value or ""
+        cited.update(ev)
         if f.status not in ("found", "not_stated"):
             warnings.append(f"{f.name} is {f.status}: check the source.")
-        if not set(f.evidence) <= blocks.keys() or (f.value and not f.evidence):
+        if not set(ev) <= blocks.keys() or (val and not ev):
             warnings.append(f"{f.name}: missing or invalid citation.")
     for n, line in enumerate(result.lines, 1):
-        cited.update(line.evidence)
-        if not line.evidence or not set(line.evidence) <= blocks.keys():
+        ev = list(line.evidence or [])
+        cited.update(ev)
+        if not ev or not set(ev) <= blocks.keys():
             warnings.append(f"Line {n}: missing or invalid citation.")
-    ref = found["reference"].value if "reference" in found else ""
+    ref_fact = found.get("reference")
+    ref = (ref_fact.value or "") if ref_fact is not None else ""
     if ref and not any(ref in text for text in blocks.values()):
         warnings.append("Quote reference was not found verbatim in the source.")
     statuses = {n: found[n].status if n in found else "not_stated" for n in llm.FACTS}
@@ -188,8 +209,12 @@ def record(label, filename, digest, blocks, file_warnings, result, count):
         "evidence": {k: v for k, v in blocks.items() if k in cited},
         "source": blocks, "statuses": statuses, "lines": [x.model_dump() for x in result.lines],
         # ambiguous and conflicting values are kept for review, with their status
-        "facts": {n: found[n].value if n in found and statuses[n] != "not_stated" else "" for n in llm.FACTS},
-        "cites": {f.name: f.evidence for f in result.facts}}
+        "facts": {
+            n: (found[n].value or "") if n in found and statuses[n] != "not_stated" else ""
+            for n in llm.FACTS
+        },
+        "cites": {f.name: list(f.evidence or []) for f in result.facts},
+    }
 
 
 @app.get("/comparisons/{cid}/export")
@@ -207,10 +232,16 @@ def export_data(cid: int, format: str = "csv", s=Depends(db)):
 @app.get("/comparisons/{cid}/status")
 def status(cid: int, s=Depends(db)):
     c = get(s, Comparison, cid)
-    return {"title": c.title, "config": c.config,
-            "quotations": [{"id": q.id, "label": q.data["label"], "verified": q.data.get("verified", False)}
-                           for q in c.quotations],
-            "reports": [{"id": r.id, "stale": r.stale, "approval": r.approval} for r in c.reports]}
+    cfg = aed_config(c.config)
+    return {
+        "title": c.title,
+        "config": cfg,
+        "quotations": [
+            {"id": q.id, "label": q.data["label"], "verified": q.data.get("verified", False)}
+            for q in c.quotations
+        ],
+        "reports": [{"id": r.id, "stale": r.stale, "approval": r.approval} for r in c.reports],
+    }
 
 
 @app.get("/quotations/{qid}")
@@ -271,20 +302,21 @@ def delete_quotation(qid: int, s=Depends(db)):
 
 
 @app.post("/comparisons/{cid}/evaluate")
-def run_evaluation(cid: int, body: Rates, s=Depends(db)):
+def run_evaluation(cid: int, body: EvaluateRequest | None = None, s=Depends(db)):
     c = get(s, Comparison, cid)
-    new = body.model_dump()
-    if any(new[k] != c.config[k] for k in new):
-        c.config = {**c.config, **new}
-        changed(s, c, "rates changed")
-    return report.assess(c.config, verified_quotes(c))
+    cfg = aed_config(c.config)
+    if cfg != c.config:
+        c.config = cfg
+        changed(s, c, "normalized currency to AED")
+    return report.assess(cfg, verified_quotes(c))
 
 
 @app.post("/comparisons/{cid}/reports", status_code=201)
 def make_report(cid: int, s=Depends(db)):
     c = get(s, Comparison, cid)
+    cfg = aed_config(c.config)
     try:
-        body, table = report.write(c.config, verified_quotes(c))
+        body, table = report.write(cfg, verified_quotes(c))
     except RuntimeError as exc:
         raise HTTPException(502, str(exc))
     r = Report(body=body, table=table)
